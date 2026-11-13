@@ -2636,6 +2636,7 @@ function renderSettings(yr,cfg){
       <button class="btn btn-ghost btn-sm" onclick="doExportCSV()">⬇ Export Shipments CSV</button>
       <button class="btn btn-ghost btn-sm" onclick="doImportShipCSV()" title="Import shipments from CSV — same columns as export, duplicates by Order No are skipped">📂 Import Shipments CSV</button>
       <button class="btn btn-ghost btn-sm" onclick="doImportJSON()">⬆ Import JSON</button>
+      <button class="btn btn-ok btn-sm" onclick="doFullBackup()" title="Everything: shipments, catalog, costings, quotations, orders, P&L — for moving to the Hand Touch server">⬇ Full Backup (সব ডাটা)</button>
       <button class="btn btn-err btn-sm" onclick="resetYear('${yr}')">↺ Reset ${yr} Data</button>
     </div>
   </div>
@@ -3653,6 +3654,15 @@ function doImportShipCSV(){
     r.readAsText(f);
   };
   inp.click();
+}
+// সম্পূর্ণ ব্যাকআপ — নতুন Hand Touch সার্ভারে সব ডাটা নেওয়ার জন্য (GitHub টোকেন বাদ দিয়ে)
+function doFullBackup(){
+  const o=JSON.parse(JSON.stringify(D));if(o.cloud)o.cloud={gistId:'',token:'',autoSync:false};
+  const n=Object.values(o.years||{}).reduce((a,y)=>a+((y&&y.shipments)||[]).length,0);
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({app:'export-manager-full',exported:new Date().toISOString(),data:o})],{type:'application/json'}));
+  a.download='export-manager-full-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();
+  toast('⬇ Full backup: '+n+' shipments, '+((o.catalog||[]).length)+' catalog, '+((o.costings||[]).length)+' costings, '+((o.quotations||[]).length)+' quotations');
 }
 function doImportJSON(){
   const inp=document.createElement('input');inp.type='file';inp.accept='.json';
