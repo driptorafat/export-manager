@@ -1304,11 +1304,12 @@ function toast(msg,ms=2200){const t=$('toast');t.textContent=msg;t.classList.add
 
 let _confCb=null;
 function confirm2(title,msg,cb,btnTxt='Delete',cls='btn-err'){
+  const f=$('conf-force');if(f)f.remove();
   $('conf-title').textContent=title;$('conf-msg').textContent=msg;
   $('conf-ok').textContent=btnTxt;$('conf-ok').className='btn '+cls;
   _confCb=cb;$('conf-ov').classList.add('open');
 }
-function closeConf(){$('conf-ov').classList.remove('open');_confCb=null}
+function closeConf(){$('conf-ov').classList.remove('open');_confCb=null;const f=$('conf-force');if(f)f.remove()}
 $('conf-ok').onclick=()=>{$('conf-ov').classList.remove('open');if(_confCb){_confCb();_confCb=null}};
 $('conf-ov').onclick=e=>{if(e.target===$('conf-ov'))closeConf()};
 
@@ -2652,7 +2653,7 @@ ${prefsSettingsHTML()}
 </div>`;
 }
 function saveSettings(yr){const cfg=getCfg(yr);cfg.usdToBdt=parseFloat($('s-rate').value)||121.8;cfg.personalProfitPct=parseFloat($('s-pers-prof').value)||1;cfg.personalIncPct=parseFloat($('s-pers-inc').value)||1;setCfg(yr,cfg);toast('Settings saved');if(D.cloud&&D.cloud.autoSync)doSync()}
-function saveCloudSettings(){D.cloud={token:$('s-token').value.trim(),gistId:$('s-gist').value.trim(),autoSync:$('s-auto').checked};saveAll(D);toast('Cloud config saved')}
+function saveCloudSettings(){const prev=D.cloud||{};const gid=$('s-gist').value.trim();D.cloud=Object.assign({},prev,{token:$('s-token').value.trim(),gistId:gid,autoSync:$('s-auto').checked,onboardDone:true});if(gid!==prev.gistId)D.cloud.lastSeen='';saveAll(D);toast(gid&&gid!==prev.gistId?'Cloud config saved — now press “Pull from Cloud”':'Cloud config saved')}
 function resetYear(yr){confirm2('Reset '+yr+' data?','This restores the original seed data for '+yr+' (only if it is 2025) or clears all shipments.',()=>{if(yr==='2025'){D.years['2025']=JSON.parse(JSON.stringify(SEED))}else{D.years[yr]={shipments:[],settings:{...DEF_SETTINGS}}};saveAll(D);render();toast('Reset done');},'Reset','btn-err')}
 
 // ── PRINT REPORTS PAGE ────────────────────────────────────────────────────────
@@ -3676,46 +3677,100 @@ function setSyncStatus(type,msg){
   el.innerHTML=`<span class="sync-dot sync-${type}"></span>${msg}`;
   const sb=$('sb-sync');if(sb)sb.innerHTML=`<span class="sync-dot sync-${type}"></span>${msg}`;
 }
-async function doSync(){
+// ── CLOUD SYNC SAFETY ────────────────────────────────────────────────────────
+// D.cloud.lastSeen = the gist's updated_at this device last pulled or pushed.
+// If the cloud copy changed since then (another device synced) — or this device has
+// never pulled — pushing would overwrite newer data, so we stop and ask first.
+const _GH='https://api.github.com/gists/';
+function _ghHeaders(tok,json){const h={'Accept':'application/vnd.github+json'};if(tok)h['Authorization']='Bearer '+tok;if(json)h['Content-Type']='application/json';return h}
+async function _fetchCloud(cloud){
+  const res=await fetch(_GH+cloud.gistId+'?t='+Date.now(),{headers:_ghHeaders(cloud.token),cache:'no-store'});
+  if(!res.ok)throw new Error(res.status===404?'Gist not found — check the Gist ID':'Cloud read failed: '+res.status);
+  const g=await res.json();const f=g.files&&g.files['exportmanager.json'];
+  if(!f)return{g,data:null};
+  const txt=f.truncated?await (await fetch(f.raw_url,{cache:'no-store'})).text():f.content;
+  return{g,data:JSON.parse(txt)};
+}
+function _countsOf(years){const o={};Object.keys(years||{}).forEach(y=>o[y]=((years[y]||{}).shipments||[]).length);return o}
+let _syncBlocked=false;
+async function doSync(force){
   const cloud=D.cloud||{};
   if(!cloud.token){toast('Add a GitHub token in Settings > Cloud Sync');return}
+  if(_syncBlocked&&!force)return;
   setSyncStatus('warn','Syncing…');
   try{
     let gistId=cloud.gistId;
     const data=JSON.stringify({currentYear:D.currentYear,years:D.years,contactsMeta:D.contactsMeta||{},prefs:D.prefs||{}});
     if(!gistId){
-      // Create new gist
-      const res=await fetch('https://api.github.com/gists',{method:'POST',headers:{'Authorization':'Bearer '+cloud.token,'Content-Type':'application/json','Accept':'application/vnd.github+json'},body:JSON.stringify({description:'Export Manager Data',public:false,files:{'exportmanager.json':{content:data}}})});
+      const res=await fetch('https://api.github.com/gists',{method:'POST',headers:_ghHeaders(cloud.token,true),body:JSON.stringify({description:'Export Manager Data',public:false,files:{'exportmanager.json':{content:data}}})});
       if(!res.ok)throw new Error('Create failed: '+res.status);
-      const g=await res.json();gistId=g.id;D.cloud.gistId=gistId;saveAll(D);toast('☁ Gist created: '+gistId);
+      const g=await res.json();gistId=g.id;D.cloud.gistId=gistId;D.cloud.lastSeen=g.updated_at;saveAll(D);toast('☁ Gist created: '+gistId);
     } else {
-      const res=await fetch('https://api.github.com/gists/'+gistId,{method:'PATCH',headers:{'Authorization':'Bearer '+cloud.token,'Content-Type':'application/json','Accept':'application/vnd.github+json'},body:JSON.stringify({files:{'exportmanager.json':{content:data}}})});
+      if(!force){
+        const {g,data:remote}=await _fetchCloud(cloud);
+        const changed=!cloud.lastSeen||g.updated_at!==cloud.lastSeen;
+        if(changed&&remote&&remote.years){
+          const rc=_countsOf(remote.years),lc=_countsOf(D.years);
+          const diff=Object.keys(rc).filter(y=>rc[y]!==(lc[y]||0)).map(y=>`${y}: cloud ${rc[y]} · this device ${lc[y]||0}`);
+          _syncBlocked=true;setSyncStatus('err','Sync paused');
+          confirm2(cloud.lastSeen?'Cloud has newer changes':'Load your cloud data first',
+            (cloud.lastSeen?'Another device synced since this one last pulled. ':'This device has never pulled from the cloud. ')+
+            'Uploading now would replace the cloud copy with this device\'s data'+(diff.length?' ('+diff.join(' · ')+')':'')+'. Pull the cloud data first (recommended).',
+            ()=>{_syncBlocked=false;doPull()},'⬇ Pull cloud data','btn-pri');
+          _syncOverwriteOffer();
+          return;
+        }
+      }
+      const res=await fetch(_GH+gistId,{method:'PATCH',headers:_ghHeaders(cloud.token,true),body:JSON.stringify({files:{'exportmanager.json':{content:data}}})});
       if(!res.ok)throw new Error('Sync failed: '+res.status);
+      const g=await res.json();D.cloud.lastSeen=g.updated_at;saveAll(D);
     }
+    _syncBlocked=false;
     setSyncStatus('ok','Synced '+new Date().toLocaleTimeString());toast('☁ Synced to cloud');
   }catch(e){setSyncStatus('err','Sync error');toast('Sync error: '+e.message)}
 }
-async function doPull(){
+// Secondary "overwrite anyway" link under the confirm buttons, for when this device really is the source of truth
+function _syncOverwriteOffer(){
+  const box=$('conf-box');if(!box)return;let l=$('conf-force');
+  if(!l){l=document.createElement('div');l.id='conf-force';l.style.cssText='margin-top:12px;font-size:12px';box.appendChild(l)}
+  l.innerHTML='<a href="#" style="color:var(--err)" onclick="closeConf();this.parentNode.remove();confirm2(\'Overwrite the cloud copy?\',\'The cloud data will be replaced with this device\\\'s data. Older versions stay in the Gist history.\',()=>doSync(true),\'Overwrite cloud\',\'btn-err\');return false">This device is correct — overwrite cloud anyway</a>';
+  const clean=()=>{const x=$('conf-force');if(x)x.remove()};$('conf-ok').addEventListener('click',clean,{once:true});
+}
+async function doPull(silent){
   const cloud=D.cloud||{};
-  if(!cloud.gistId){toast('No Gist ID configured in Settings');return}
+  if(!cloud.gistId){toast('No Gist ID configured in Settings');return false}
   setSyncStatus('warn','Pulling…');
   try{
-    const headers={'Accept':'application/vnd.github+json'};
-    if(cloud.token)headers['Authorization']='Bearer '+cloud.token;
-    const res=await fetch('https://api.github.com/gists/'+cloud.gistId,{headers});
-    if(!res.ok)throw new Error('Pull failed: '+res.status);
-    const g=await res.json();
-    const file=g.files['exportmanager.json'];
-    if(!file)throw new Error('No data file in gist');
-    const parsed=JSON.parse(file.content);
+    const {g,data:parsed}=await _fetchCloud(cloud);
+    if(!parsed)throw new Error('No data file in gist');
     if(parsed.years)Object.assign(D.years,parsed.years);
     if(parsed.currentYear)D.currentYear=parsed.currentYear;
     if(parsed.contactsMeta)D.contactsMeta=parsed.contactsMeta;
     if(parsed.prefs)D.prefs=parsed.prefs;
+    D.cloud.lastSeen=g.updated_at;_syncBlocked=false;
     migrateOrderStages();
     saveAll(D);updateYrSel();render();updateNavBadges();updateNotifBadge();
-    setSyncStatus('ok','Pulled '+new Date().toLocaleTimeString());toast('☁ Pulled from cloud');
-  }catch(e){setSyncStatus('err','Pull error');toast('Pull error: '+e.message)}
+    setSyncStatus('ok','Pulled '+new Date().toLocaleTimeString());if(!silent)toast('☁ Pulled from cloud');
+    return true;
+  }catch(e){setSyncStatus('err','Pull error');toast('Pull error: '+e.message);return false}
+}
+// ── FIRST RUN ON A NEW DEVICE: offer to load the cloud data ─────────────────
+function maybeCloudOnboard(){
+  const c=D.cloud||{};
+  if(c.gistId||c.onboardDone)return;
+  infoModal('Load your data on this device',`<p style="font-size:13.5px;line-height:1.6;margin-bottom:14px">This device doesn't have your Export Manager data yet. Enter your <b>Gist ID</b> (Settings → Cloud Sync on your main computer) to bring everything here.</p>
+  <div class="fg"><label>Gist ID</label><input id="ob-gist" placeholder="e.g. 167dd3a7…" autocomplete="off"></div>
+  <div class="fg"><label>GitHub token <span style="font-weight:400">(optional — only needed to save changes back to the cloud)</span></label><input id="ob-token" type="password" placeholder="ghp_…" autocomplete="off"></div>
+  <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px"><button class="btn btn-ghost" onclick="D.cloud=Object.assign(D.cloud||{},{onboardDone:true});saveAll(D);closeModal('info-ov')">Start without cloud</button><button class="btn btn-pri" id="ob-go" onclick="cloudOnboardGo()">⬇ Load my data</button></div>`);
+}
+async function cloudOnboardGo(){
+  const gist=$('ob-gist').value.trim().replace(/^.*\//,''),tok=$('ob-token').value.trim();
+  if(!gist){toast('Enter your Gist ID');return}
+  D.cloud=Object.assign(D.cloud||{},{gistId:gist,token:tok||'',autoSync:!!tok,onboardDone:true,lastSeen:''});
+  $('ob-go').disabled=true;$('ob-go').textContent='Loading…';
+  const ok=await doPull(true);
+  if(ok){closeModal('info-ov');toast('✅ Your data is loaded'+(tok?' — changes will sync automatically':' (view only — add a token in Settings to save changes)'))}
+  else{D.cloud.gistId='';$('ob-go').disabled=false;$('ob-go').textContent='⬇ Load my data'}
 }
 
 // ── COSTING CALCULATOR ────────────────────────────────────────────────────────
@@ -4989,7 +5044,8 @@ function bootApp() {
   if(!/Mac|iPhone|iPad/.test(navigator.platform))$('kb-hint').textContent='Ctrl K';
   renderSidebar();
   nav('dashboard');
-  if(D.cloud && D.cloud.gistId && D.cloud.token) setTimeout(doPull, 800);
+  if(D.cloud && D.cloud.gistId) setTimeout(()=>doPull(true), 800);
+  else setTimeout(maybeCloudOnboard, 600);
   setTimeout(updateNotifBadge, 400);
 }
 
